@@ -1,7 +1,8 @@
 "use strict";
 /* Тест ремонта каталога на реальном коде app.js (addMissingSeed/normalize/SEED) */
 const fs = require("fs");
-const src = fs.readFileSync("C:/Users/PC/Desktop/AI_CORE/assets/app.js", "utf8");
+const path = require("path");
+const src = fs.readFileSync(path.join(__dirname, "..", "assets", "app.js"), "utf8");
 
 function extract(name) {
   const start = src.indexOf("function " + name + "(");

@@ -246,6 +246,41 @@ h1,h2,h3,h4{margin:0;line-height:1.25;font-family:var(--font-heading)}
 .economics-row strong{white-space:nowrap;font-size:13px}
 @media (max-width:640px){.saving{text-align:left}.economics-row{align-items:flex-start}.economics-row strong{font-size:12px}}
 
+/* ---------- expense ledger + report ---------- */
+.expense-list{display:grid;gap:8px}
+.expense-row{display:flex;gap:10px;justify-content:space-between;align-items:flex-start;border:1px solid var(--line);background:var(--panel2);border-radius:11px;padding:10px 11px}
+.expense-main{min-width:0}
+.expense-main b{display:block;font-size:13.5px;margin-bottom:2px}
+.expense-main span{display:block;color:var(--muted);font-size:12.5px;line-height:1.4}
+.expense-acts{display:flex;gap:6px;flex:none;flex-wrap:wrap}
+.expense-empty{margin:0;color:var(--muted);font-size:13px}
+.expense-report{margin-bottom:16px;background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px}
+.expense-report-head{display:flex;gap:12px;justify-content:space-between;align-items:flex-start;margin-bottom:12px;flex-wrap:wrap}
+.expense-report-head h2{font-size:16px}
+.expense-report-head p{margin:3px 0 0;color:var(--muted);font-size:12.5px}
+.expense-report-filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+.expense-report-filters label{display:inline-flex;gap:6px;align-items:center;font-size:13px;color:var(--muted)}
+.expense-report-filters input[type=date]{padding:7px 9px;border-radius:8px;border:1px solid var(--line-strong);background:var(--panel2);color:var(--txt)}
+.expense-report-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:14px}
+.expense-report-summary>div{border:1px solid var(--line);background:var(--panel2);border-radius:11px;padding:10px 12px}
+.expense-report-summary span{display:block;color:var(--muted);font-size:12px}
+.expense-report-summary strong{display:block;margin-top:4px;font-size:15px}
+.expense-report-summary small{display:block;margin-top:4px;color:var(--warn);font-size:11.5px}
+.expense-report-grid{display:grid;grid-template-columns:1.2fr .8fr;gap:12px;margin-bottom:14px}
+.expense-report-grid h3,.expense-chart-head h3{font-size:13px;margin:0 0 8px;text-transform:uppercase;letter-spacing:.5px;color:var(--muted)}
+.expense-break{display:grid;gap:7px}
+.expense-break>div{display:flex;justify-content:space-between;gap:10px;border:1px solid var(--line);border-radius:10px;padding:9px 11px;background:var(--panel2)}
+.expense-break b{font-size:13.5px}
+.expense-break span{color:var(--muted);font-size:12.5px;text-align:right}
+.expense-chart-wrap{border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--panel2)}
+.expense-chart-head{display:flex;justify-content:space-between;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+.expense-chart{display:block;max-width:100%;height:auto}
+.expense-chart-label,.expense-chart-val{fill:var(--txt);font-size:11px}
+.expense-chart-bar{fill:var(--acc)}
+@media (max-width:760px){
+  .expense-report-grid{grid-template-columns:1fr}
+  .expense-row{flex-direction:column}
+}
 
 /* ---------- platform comparison ---------- */
 .sheet.narrow:has(.compare-picker),.sheet.narrow:has(.compare-result){max-width:980px}
