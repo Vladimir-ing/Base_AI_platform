@@ -26,6 +26,15 @@ const AUTH_METHODS = ["","Google","Email + пароль","Телефон","Apple
 const CURRENCIES = ["₽","$","€"];
 const PERIODS = ["месяц","год","разово"];
 const USAGE_OPTIONS = ["", "Ежедневно", "Еженедельно", "Редко", "Не использую"];
+const EXPENSE_TYPES = [
+  ["subscription", "Подписка"],
+  ["account", "Покупка аккаунта"],
+  ["verification", "Верификация"],
+  ["other", "Прочее"]
+];
+const EXPENSE_TYPE_LABEL = Object.fromEntries(EXPENSE_TYPES);
+const CBR_CUR = { "$": "USD", "€": "EUR" };
+const STATE_VERSION = 2;
 
 /* ==================================================================
    Фирменные иконки: цвет платформы + монограмма
@@ -244,9 +253,221 @@ function addPaymentService(name, url, note) {
 }
 
 /* ==================================================================
+   Журнал оплат (факты трат) + курс ЦБ на дату
+   ================================================================== */
+const cbrRateCache = Object.create(null);
+
+function parseAmount(v) {
+  const n = Number(String(v == null ? "" : v).replace(/\s/g, "").replace(",", "."));
+  return Number.isFinite(n) ? n : 0;
+}
+
+function normExpense(x) {
+  const currency = (x && CURRENCIES.includes(x.currency)) ? x.currency : "₽";
+  const type = (x && EXPENSE_TYPE_LABEL[x.type]) ? x.type : "other";
+  const amount = parseAmount(x && x.amount);
+  const cbrRate = x && x.cbrRate != null && x.cbrRate !== "" ? parseAmount(x.cbrRate) : null;
+  let amountRub = x && x.amountRub != null && x.amountRub !== "" ? parseAmount(x.amountRub) : null;
+  if (currency === "₽") amountRub = amount;
+  else if (amountRub == null && cbrRate != null && cbrRate > 0) amountRub = Math.round(amount * cbrRate * 100) / 100;
+  return {
+    id: safeEntityId(x && x.id, "e" + Math.random().toString(36).slice(2, 9)),
+    platformId: safeEntityId(x && x.platformId, ""),
+    date: nz(x && x.date).slice(0, 10) || todayISO(),
+    amount: amount,
+    currency: currency,
+    type: type,
+    note: nz(x && x.note).trim(),
+    paymentId: safeEntityId(x && x.paymentId, ""),
+    period: (x && PERIODS.includes(x.period)) ? x.period : "месяц",
+    tier: nz(x && x.tier).trim(),
+    renewsOn: nz(x && x.renewsOn).slice(0, 10),
+    cbrRate: cbrRate,
+    amountRub: amountRub
+  };
+}
+
+function expensesForPlatform(platformId) {
+  return state.expenses
+    .filter(e => e.platformId === platformId)
+    .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : a.id < b.id ? 1 : -1));
+}
+
+function expenseById(id) {
+  return state.expenses.find(e => e.id === id) || null;
+}
+
+function expenseRub(e) {
+  if (e.currency === "₽") return Number(e.amount) || 0;
+  if (e.amountRub != null && e.amountRub !== "") return Number(e.amountRub) || 0;
+  if (e.cbrRate != null && e.cbrRate > 0) return Math.round(Number(e.amount) * Number(e.cbrRate) * 100) / 100;
+  return 0;
+}
+
+function applySubscriptionExpense(exp) {
+  if (!exp || exp.type !== "subscription" || !exp.platformId) return;
+  const p = byId(exp.platformId);
+  if (!p) return;
+  p.plan.tier = exp.tier || p.plan.tier;
+  p.plan.price = String(exp.amount);
+  p.plan.currency = exp.currency;
+  p.plan.period = exp.period || "месяц";
+  if (exp.renewsOn) p.plan.renewsOn = exp.renewsOn;
+  if (exp.paymentId) p.plan.paymentId = exp.paymentId;
+  p.checkedAt = exp.date;
+  p.updatedAt = todayISO();
+}
+
+function upsertExpense(raw) {
+  const exp = normExpense(raw);
+  if (!exp.platformId) throw new Error("platform_required");
+  if (!(exp.amount > 0)) throw new Error("amount_required");
+  const i = state.expenses.findIndex(e => e.id === exp.id);
+  if (i >= 0) state.expenses[i] = exp;
+  else state.expenses.push(exp);
+  if (exp.type === "subscription") applySubscriptionExpense(exp);
+  return exp;
+}
+
+function removeExpense(id) {
+  const i = state.expenses.findIndex(e => e.id === id);
+  if (i < 0) return null;
+  const [gone] = state.expenses.splice(i, 1);
+  return gone;
+}
+
+function shiftIsoDate(iso, days) {
+  const d = new Date(iso + "T12:00:00");
+  if (isNaN(d)) return iso;
+  d.setDate(d.getDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+function cbrArchiveUrl(iso) {
+  const [y, m, d] = iso.split("-");
+  return "https://www.cbr-xml-daily.ru/archive/" + y + "/" + m + "/" + d + "/daily_json.js";
+}
+
+async function fetchCbrPayload(iso) {
+  const urls = iso === todayISO()
+    ? ["https://www.cbr-xml-daily.ru/daily_json.js", cbrArchiveUrl(iso)]
+    : [cbrArchiveUrl(iso)];
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, { credentials: "omit" });
+      if (!res.ok) continue;
+      return await res.json();
+    } catch (_) { /* пробуем следующий адрес или день */ }
+  }
+  return null;
+}
+
+async function getCbrRate(isoDate, currency) {
+  const code = CBR_CUR[currency];
+  if (!code) return { rate: 1, date: isoDate, source: "rub" };
+  let date = isoDate || todayISO();
+  for (let step = 0; step < 8; step++) {
+    const cacheKey = date + "|" + code;
+    if (Object.prototype.hasOwnProperty.call(cbrRateCache, cacheKey)) {
+      const cached = cbrRateCache[cacheKey];
+      if (cached) return { rate: cached.rate, date: cached.date, source: "cache" };
+    }
+    const payload = await fetchCbrPayload(date);
+    const row = payload && payload.Valute && payload.Valute[code];
+    if (row && Number(row.Value) > 0) {
+      const rate = Number(row.Value) / (Number(row.Nominal) || 1);
+      cbrRateCache[cacheKey] = { rate: rate, date: date };
+      return { rate: rate, date: date, source: "cbr" };
+    }
+    cbrRateCache[cacheKey] = null;
+    date = shiftIsoDate(date, -1);
+  }
+  return null;
+}
+
+function monthRange(offset) {
+  const now = new Date();
+  const start = new Date(now.getFullYear(), now.getMonth() + (offset || 0), 1);
+  const end = new Date(now.getFullYear(), now.getMonth() + (offset || 0) + 1, 0);
+  const iso = d => d.toISOString().slice(0, 10);
+  return { from: iso(start), to: iso(end) };
+}
+
+function expensesInRange(from, to) {
+  return state.expenses.filter(e => e.date >= from && e.date <= to);
+}
+
+function reportTotals(list) {
+  const byCur = {};
+  let rub = 0;
+  let missingRate = 0;
+  list.forEach(e => {
+    byCur[e.currency] = (byCur[e.currency] || 0) + (Number(e.amount) || 0);
+    const r = expenseRub(e);
+    if (e.currency !== "₽" && !(r > 0)) missingRate++;
+    rub += r;
+  });
+  return { byCur: byCur, rub: rub, missingRate: missingRate };
+}
+
+function reportByPlatform(list) {
+  const map = Object.create(null);
+  list.forEach(e => {
+    const key = e.platformId || "_";
+    if (!map[key]) {
+      const p = byId(e.platformId);
+      map[key] = { platformId: e.platformId, name: p ? p.name : "Удалённая платформа", byCur: {}, rub: 0, count: 0 };
+    }
+    map[key].byCur[e.currency] = (map[key].byCur[e.currency] || 0) + (Number(e.amount) || 0);
+    map[key].rub += expenseRub(e);
+    map[key].count++;
+  });
+  return Object.keys(map).map(k => map[k]).sort((a, b) => b.rub - a.rub || a.name.localeCompare(b.name, "ru"));
+}
+
+function reportByType(list) {
+  const map = Object.create(null);
+  list.forEach(e => {
+    if (!map[e.type]) map[e.type] = { type: e.type, label: EXPENSE_TYPE_LABEL[e.type] || e.type, byCur: {}, rub: 0, count: 0 };
+    map[e.type].byCur[e.currency] = (map[e.type].byCur[e.currency] || 0) + (Number(e.amount) || 0);
+    map[e.type].rub += expenseRub(e);
+    map[e.type].count++;
+  });
+  return Object.keys(map).map(k => map[k]).sort((a, b) => b.rub - a.rub);
+}
+
+function moneyByCurLabel(byCur) {
+  const keys = Object.keys(byCur || {});
+  if (!keys.length) return "0 ₽";
+  return keys.map(c => fmtMoney(byCur[c], c)).join(" + ");
+}
+
+function expenseBarChart(rows, mode) {
+  if (!rows.length) return "<p class='expense-empty'>За выбранный период оплат нет.</p>";
+  const values = rows.map(r => mode === "native" ? (Object.keys(r.byCur).length === 1 ? r.byCur[Object.keys(r.byCur)[0]] : r.rub) : r.rub);
+  const max = Math.max.apply(null, values.concat([1]));
+  const width = 560;
+  const rowH = 28;
+  const labelW = 150;
+  const height = 16 + rows.length * rowH;
+  const bars = rows.map((r, i) => {
+    const y = 8 + i * rowH;
+    const val = values[i];
+    const w = Math.max(2, Math.round((val / max) * (width - labelW - 70)));
+    const label = mode === "native" && Object.keys(r.byCur).length === 1
+      ? fmtMoney(val, Object.keys(r.byCur)[0])
+      : fmtMoney(r.rub, "₽");
+    return "<text x='0' y='" + (y + 14) + "' class='expense-chart-label'>" + esc(r.name.length > 18 ? r.name.slice(0, 17) + "…" : r.name) + "</text>" +
+      "<rect x='" + labelW + "' y='" + y + "' width='" + w + "' height='18' rx='4' class='expense-chart-bar'></rect>" +
+      "<text x='" + (labelW + w + 8) + "' y='" + (y + 14) + "' class='expense-chart-val'>" + esc(label) + "</text>";
+  }).join("");
+  return "<svg class='expense-chart' viewBox='0 0 " + width + " " + height + "' width='100%' role='img' aria-label='Диаграмма трат'>" + bars + "</svg>";
+}
+
+/* ==================================================================
    Хранилище
    ================================================================== */
-let state = { version: 1, meta: null, platforms: [], payments: [], lastExport: null, theme: null };
+let state = { version: STATE_VERSION, meta: null, platforms: [], payments: [], expenses: [], lastExport: null, theme: null };
 let storageOk = true;
 let cloudUserId = "";
 let cloudSyncReady = false;
@@ -287,10 +508,11 @@ async function initAccountAccess() {
 function normalizeStateData(d) {
   d = d && typeof d === "object" ? d : {};
   return {
-    version: 1,
+    version: STATE_VERSION,
     meta: d.meta || null,
     platforms: (Array.isArray(d.platforms) ? d.platforms : []).map(normalize),
     payments: (Array.isArray(d.payments) ? d.payments : []).map(normPayment),
+    expenses: (Array.isArray(d.expenses) ? d.expenses : []).map(normExpense),
     lastExport: d.lastExport || null,
     theme: d.theme || null
   };
@@ -1385,8 +1607,233 @@ function render() { renderStats(); renderAttention(); renderEconomics(); renderF
 let openId = null;
 let openSecret = null;      // расшифрованные секреты открытой карточки
 let revealTimer = null;
+let reportRange = monthRange(0);
+let reportChartMode = "rub";
 
 function byId(id) { return state.platforms.find(p => p.id === id); }
+
+function expenseSectionHTML(platformId) {
+  const rows = expensesForPlatform(platformId);
+  let list = "<p class='expense-empty'>Пока нет оплат. Добавьте первую — подписку, покупку аккаунта или верификацию.</p>";
+  if (rows.length) {
+    list = "<div class='expense-list'>" + rows.map(e => {
+      const rub = e.currency === "₽" ? "" : (expenseRub(e) > 0 ? " · ≈ " + fmtMoney(expenseRub(e), "₽") : " · курс не указан");
+      return "<div class='expense-row'>" +
+        "<div class='expense-main'><b>" + esc(fmtDate(e.date)) + "</b>" +
+        "<span>" + esc(EXPENSE_TYPE_LABEL[e.type] || e.type) + " · " + esc(fmtMoney(e.amount, e.currency)) + esc(rub) +
+        (e.note ? " · " + esc(e.note) : "") + "</span></div>" +
+        "<div class='expense-acts'>" +
+        "<button class='btn sm' type='button' data-act='editExpense' data-expense='" + esc(e.id) + "'>Изменить</button>" +
+        "<button class='btn sm danger' type='button' data-act='delExpense' data-expense='" + esc(e.id) + "'>Удалить</button>" +
+        "</div></div>";
+    }).join("") + "</div>";
+  }
+  return "<div class='sect'><h4>Оплаты</h4>" + list +
+    "<div class='linkrow' style='margin-top:10px'>" +
+    "<button class='btn sm primary' type='button' data-act='addExpense'>Добавить оплату</button>" +
+    "</div></div>";
+}
+
+async function refreshCbrHint() {
+  const cur = $("#expCur") && $("#expCur").value;
+  const date = $("#expDate") && $("#expDate").value;
+  const amount = parseAmount($("#expAmount") && $("#expAmount").value);
+  const box = $("#expCbrBox");
+  if (!box) return;
+  if (!cur || cur === "₽") {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  $("#expCbrStatus").textContent = "Загружаю курс ЦБ…";
+  const got = await getCbrRate(date || todayISO(), cur);
+  if (!$("#expCbrBox")) return;
+  if (got && got.rate > 0) {
+    if (!$("#expCbrManual").dataset.touched) $("#expCbrManual").value = String(Math.round(got.rate * 10000) / 10000);
+    const rate = parseAmount($("#expCbrManual").value) || got.rate;
+    $("#expCbrStatus").textContent = "Курс ЦБ на " + fmtDate(got.date) + ": " + rate.toLocaleString("ru-RU", { maximumFractionDigits: 4 }) + " ₽" +
+      (amount > 0 ? " · ≈ " + fmtMoney(amount * rate, "₽") : "");
+  } else {
+    $("#expCbrStatus").textContent = "Курс ЦБ не получен. Введите курс вручную.";
+  }
+}
+
+function askExpenseFields(platformId, existing) {
+  const e = existing || {
+    platformId: platformId,
+    date: todayISO(),
+    amount: "",
+    currency: (byId(platformId) && byId(platformId).plan.currency) || "₽",
+    type: "subscription",
+    note: "",
+    paymentId: (byId(platformId) && byId(platformId).plan.paymentId) || "",
+    period: (byId(platformId) && byId(platformId).plan.period) || "месяц",
+    tier: (byId(platformId) && byId(platformId).plan.tier) || "",
+    renewsOn: "",
+    cbrRate: null
+  };
+  const typeOpts = EXPENSE_TYPES.map(t =>
+    "<option value='" + t[0] + "'" + (e.type === t[0] ? " selected" : "") + ">" + t[1] + "</option>").join("");
+  return modal({
+    title: existing ? "Изменить оплату" : "Новая оплата",
+    sub: (byId(platformId) || {}).name || "",
+    body: "<div class='form'>" +
+      "<div class='f'><label>Дата *</label><input id='expDate' type='date' value='" + esc(e.date) + "'></div>" +
+      "<div class='f'><label>Тип *</label><select id='expType'>" + typeOpts + "</select></div>" +
+      "<div class='f'><label>Сумма *</label><input id='expAmount' inputmode='decimal' value='" + esc(e.amount === 0 ? "" : e.amount) + "'></div>" +
+      "<div class='f'><label>Валюта</label><select id='expCur'>" +
+        CURRENCIES.map(c => "<option" + (c === e.currency ? " selected" : "") + ">" + c + "</option>").join("") + "</select></div>" +
+      "<div class='f wide' id='expCbrBox' hidden><label>Курс ЦБ к рублю</label>" +
+        "<input id='expCbrManual' inputmode='decimal' value='" + esc(e.cbrRate == null ? "" : e.cbrRate) + "'>" +
+        "<span class='tip' id='expCbrStatus'></span></div>" +
+      "<div class='f'><label>Чем платили</label>" + paySelectHTML(e.paymentId, platformId).replace("id='fPay'", "id='expPay'") + "</div>" +
+      "<div class='f wide' id='expSubFields'><label>Для подписки</label>" +
+        "<div class='form' style='margin-top:8px'>" +
+        "<div class='f'><label>Тариф</label><input id='expTier' value='" + esc(e.tier) + "' placeholder='Pro / Plus…'></div>" +
+        "<div class='f'><label>Период</label><select id='expPeriod'>" +
+          PERIODS.map(x => "<option" + (x === e.period ? " selected" : "") + ">" + x + "</option>").join("") + "</select></div>" +
+        "<div class='f'><label>Следующее списание</label><input id='expRenews' type='date' value='" + esc(e.renewsOn) + "'></div>" +
+        "</div><span class='tip'>После сохранения текущий тариф на карточке обновится.</span></div>" +
+      "<div class='f wide'><label>Заметка</label><input id='expNote' value='" + esc(e.note) + "' placeholder='за что именно'></div>" +
+      "</div>",
+    buttons: [{ label: "Отмена", value: null }, { spacer: true }, {
+      label: existing ? "Сохранить" : "Добавить",
+      variant: "primary",
+      validate: () => {
+        if (!$("#expDate").value) return "Укажите дату.";
+        if (!(parseAmount($("#expAmount").value) > 0)) return "Укажите сумму больше нуля.";
+        const cur = $("#expCur").value;
+        if (cur !== "₽" && !(parseAmount($("#expCbrManual").value) > 0)) {
+          return "Для " + cur + " укажите курс ЦБ или дождитесь загрузки.";
+        }
+        return null;
+      },
+      value: () => {
+        const cur = $("#expCur").value;
+        const amount = parseAmount($("#expAmount").value);
+        const rate = cur === "₽" ? null : parseAmount($("#expCbrManual").value);
+        return {
+          id: existing && existing.id,
+          platformId: platformId,
+          date: $("#expDate").value,
+          amount: amount,
+          currency: cur,
+          type: $("#expType").value,
+          note: $("#expNote").value.trim(),
+          paymentId: ["__new", "__newsvc", "__manage"].includes($("#expPay").value) ? "" : $("#expPay").value,
+          period: $("#expPeriod").value,
+          tier: $("#expTier").value.trim(),
+          renewsOn: $("#expRenews").value,
+          cbrRate: rate,
+          amountRub: cur === "₽" ? amount : (rate > 0 ? Math.round(amount * rate * 100) / 100 : null)
+        };
+      }
+    }],
+    onOpen: body => {
+      const syncSub = () => {
+        const sub = $("#expSubFields");
+        if (sub) sub.style.display = $("#expType").value === "subscription" ? "" : "none";
+      };
+      syncSub();
+      $("#expType").addEventListener("change", syncSub);
+      $("#expCur").addEventListener("change", () => {
+        if ($("#expCbrManual")) { $("#expCbrManual").dataset.touched = ""; $("#expCbrManual").value = ""; }
+        refreshCbrHint();
+      });
+      $("#expDate").addEventListener("change", () => {
+        if ($("#expCbrManual")) { $("#expCbrManual").dataset.touched = ""; $("#expCbrManual").value = ""; }
+        refreshCbrHint();
+      });
+      $("#expAmount").addEventListener("input", refreshCbrHint);
+      $("#expCbrManual").addEventListener("input", () => {
+        $("#expCbrManual").dataset.touched = "1";
+        const cur = $("#expCur").value;
+        const amount = parseAmount($("#expAmount").value);
+        const rate = parseAmount($("#expCbrManual").value);
+        if (cur !== "₽" && rate > 0) {
+          $("#expCbrStatus").textContent = "Курс вручную: " + rate.toLocaleString("ru-RU", { maximumFractionDigits: 4 }) + " ₽" +
+            (amount > 0 ? " · ≈ " + fmtMoney(amount * rate, "₽") : "");
+        }
+      });
+      refreshCbrHint();
+    }
+  });
+}
+
+async function flowExpense(platformId, expenseId) {
+  const existing = expenseId ? expenseById(expenseId) : null;
+  const data = await askExpenseFields(platformId, existing);
+  if (!data) return;
+  try {
+    upsertExpense(data);
+    save();
+    render();
+    toast(existing ? "Оплата сохранена" : "Оплата добавлена");
+    if (openId === platformId) openCard(platformId);
+  } catch (err) {
+    toast(err && err.message === "amount_required" ? "Укажите сумму" : "Не удалось сохранить оплату");
+  }
+}
+
+function renderExpenseReport() {
+  const box = $("#expenseReport");
+  if (!box) return;
+  const from = reportRange.from;
+  const to = reportRange.to;
+  const list = expensesInRange(from, to);
+  const totals = reportTotals(list);
+  const byPlatform = reportByPlatform(list);
+  const byType = reportByType(list);
+  const currencies = Object.keys(totals.byCur);
+  const chartMode = (reportChartMode === "native" && currencies.length === 1) ? "native" : "rub";
+  reportChartMode = chartMode === "native" ? "native" : "rub";
+
+  box.hidden = false;
+  box.innerHTML =
+    "<div class='expense-report-head'>" +
+      "<div><h2>Отчёт по тратам</h2>" +
+      "<p>Факт оплат за период. Сводка сверху — прогноз по текущим подпискам.</p></div>" +
+      "<button class='btn sm' type='button' data-act='closeReport'>Скрыть</button>" +
+    "</div>" +
+    "<div class='expense-report-filters'>" +
+      "<button class='btn sm' type='button' data-act='reportMonth' data-offset='0'>Этот месяц</button>" +
+      "<button class='btn sm' type='button' data-act='reportMonth' data-offset='-1'>Прошлый месяц</button>" +
+      "<label>С <input id='reportFrom' type='date' value='" + esc(from) + "'></label>" +
+      "<label>По <input id='reportTo' type='date' value='" + esc(to) + "'></label>" +
+      "<button class='btn sm primary' type='button' data-act='reportApply'>Показать</button>" +
+    "</div>" +
+    "<div class='expense-report-summary'>" +
+      "<div><span>Итого по валютам</span><strong>" + esc(moneyByCurLabel(totals.byCur)) + "</strong></div>" +
+      "<div><span>Справочно в ₽ по курсу ЦБ</span><strong>" + esc(fmtMoney(totals.rub, "₽")) + "</strong>" +
+        (totals.missingRate ? "<small>Без курса: " + totals.missingRate + "</small>" : "") + "</div>" +
+      "<div><span>Записей</span><strong>" + list.length + "</strong></div>" +
+    "</div>" +
+    "<div class='expense-report-grid'>" +
+      "<div><h3>По сервисам</h3>" +
+        (byPlatform.length
+          ? "<div class='expense-break'>" + byPlatform.map(r =>
+              "<div><b>" + esc(r.name) + "</b><span>" + esc(moneyByCurLabel(r.byCur)) +
+              (Object.keys(r.byCur).length > 1 || r.byCur["₽"] == null ? " · ≈ " + esc(fmtMoney(r.rub, "₽")) : "") +
+              "</span></div>").join("") + "</div>"
+          : "<p class='expense-empty'>Нет данных</p>") +
+      "</div>" +
+      "<div><h3>По типам</h3>" +
+        (byType.length
+          ? "<div class='expense-break'>" + byType.map(r =>
+              "<div><b>" + esc(r.label) + "</b><span>" + esc(moneyByCurLabel(r.byCur)) + "</span></div>").join("") + "</div>"
+          : "<p class='expense-empty'>Нет данных</p>") +
+      "</div>" +
+    "</div>" +
+    "<div class='expense-chart-wrap'>" +
+      "<div class='expense-chart-head'><h3>Диаграмма</h3>" +
+        "<div class='linkrow'>" +
+        "<button class='btn sm" + (reportChartMode === "rub" ? " primary" : "") + "' type='button' data-act='chartMode' data-mode='rub'>В рублях</button>" +
+        "<button class='btn sm" + (reportChartMode === "native" ? " primary" : "") + "' type='button' data-act='chartMode' data-mode='native'" +
+          (currencies.length !== 1 ? " disabled title='Доступно, когда в периоде одна валюта'" : "") + ">В валюте оплат</button>" +
+        "</div></div>" +
+      expenseBarChart(byPlatform, reportChartMode) +
+    "</div>";
+}
 
 function closeCard() {
   $("#cardOv").hidden = true;
@@ -1474,6 +1921,8 @@ async function openCard(id) {
   if (p.tags.length) kv.push(["Теги", p.tags.join(", ")]);
   if (kv.length) h += "<div class='sect'><h4>Тариф и учёт</h4><dl class='kv'>" +
     kv.map(r => "<dt>" + esc(r[0]) + "</dt><dd>" + (r[2] ? r[1] : esc(r[1])) + "</dd>").join("") + "</dl></div>";
+
+  h += expenseSectionHTML(p.id);
 
   /* если это сервис оплаты — что через него платится */
   if (p.category === PAY_CAT) {
@@ -1569,11 +2018,15 @@ function fieldsHTML(p, sec, secState) {
       "<div class='f'><label>&nbsp;</label><label class='check'><input type='checkbox' id='f2fa'" + (p.account.twoFactor ? " checked" : "") + "> Включена двухфакторная авторизация</label></div>" +
     "</div></div>" +
 
-    "<div class='f-group'><h4>Тариф</h4><div class='form'>" +
+    "<div class='f-group'><h4>Текущий тариф</h4>" +
+      "<div class='note'>Цена и период меняются из журнала оплат: добавьте оплату типа «Подписка». Здесь можно поправить только название тарифа, дату продления и способ оплаты.</div>" +
+      "<div class='form'>" +
       "<div class='f'><label>Название тарифа</label><input id='fTier' placeholder='Free / Plus / Pro…' value='" + esc(p.plan.tier) + "'></div>" +
-      "<div class='f'><label>Цена</label><input id='fPrice' inputmode='decimal' value='" + esc(p.plan.price) + "'></div>" +
-      "<div class='f'><label>Валюта</label><select id='fCur'>" + opt(CURRENCIES, p.plan.currency) + "</select></div>" +
-      "<div class='f'><label>Период</label><select id='fPeriod'>" + opt(PERIODS, p.plan.period) + "</select></div>" +
+      "<div class='f'><label>Цена</label><input id='fPrice' inputmode='decimal' value='" + esc(p.plan.price) + "' readonly></div>" +
+      "<div class='f'><label>Валюта</label><select id='fCur' disabled>" + opt(CURRENCIES, p.plan.currency) + "</select>" +
+        "<input type='hidden' id='fCurVal' value='" + esc(p.plan.currency) + "'></div>" +
+      "<div class='f'><label>Период</label><select id='fPeriod' disabled>" + opt(PERIODS, p.plan.period) + "</select>" +
+        "<input type='hidden' id='fPeriodVal' value='" + esc(p.plan.period) + "'></div>" +
       "<div class='f'><label>Дата продления</label><input id='fRenews' type='date' value='" + esc(p.plan.renewsOn) + "'></div>" +
       "<div class='f'><label>Чем платим</label>" + paySelectHTML(p.plan.paymentId, p.id) +
         "<span class='tip'>Сервис-посредник или карта. Новый добавляется прямо здесь, ⚙ — управление списком.</span></div>" +
@@ -1666,8 +2119,8 @@ async function saveEdit() {
   p.plan = {
     tier: $("#fTier").value.trim(),
     price: $("#fPrice").value.trim(),
-    currency: $("#fCur").value,
-    period: $("#fPeriod").value,
+    currency: ($("#fCurVal") && $("#fCurVal").value) || $("#fCur").value || p.plan.currency || "₽",
+    period: ($("#fPeriodVal") && $("#fPeriodVal").value) || $("#fPeriod").value || p.plan.period || "месяц",
     renewsOn: $("#fRenews").value,
     paymentId: ["__new", "__newsvc", "__manage"].includes($("#fPay").value) ? "" : $("#fPay").value,
     paymentLabel: ""
@@ -1711,11 +2164,16 @@ function download(name, text) {
 function doExport(withSecrets) {
   const data = {
     kind: "ai-platforms-base",
-    version: 1,
+    version: STATE_VERSION,
     exportedAt: new Date().toISOString(),
     withSecrets: !!withSecrets,
     meta: withSecrets ? state.meta : null,
     payments: withSecrets ? state.payments : [],
+    expenses: withSecrets ? state.expenses : state.expenses.map(e => {
+      const c = Object.assign({}, e);
+      c.paymentId = "";
+      return c;
+    }),
     platforms: state.platforms.map(p => {
       const c = JSON.parse(JSON.stringify(p));
       if (!withSecrets) {
@@ -1763,6 +2221,7 @@ async function doImport(data) {
     state.meta = data.meta || null;
     state.payments = (data.payments || []).map(normPayment);
     state.platforms = incoming;
+    state.expenses = (data.expenses || []).map(normExpense);
     cryptoKey = null;
     migratePayments();
     save(); render();
@@ -1840,6 +2299,20 @@ async function doImport(data) {
     if (p.plan.paymentId && !payEntity(p.plan.paymentId)) p.plan.paymentId = "";
     if (p.plan.paymentId === p.id) p.plan.paymentId = "";
   });
+  const landedIds = new Set(landed.map(p => p.id));
+  const incomingExpenses = (data.expenses || []).map(normExpense).map(e => {
+    const next = Object.assign({}, e, {
+      id: uid(),
+      platformId: idMap[e.platformId] || e.platformId
+    });
+    if (next.paymentId && !payEntity(next.paymentId)) next.paymentId = "";
+    return next;
+  }).filter(e => landedIds.has(e.platformId));
+  if (mode === "replace") {
+    state.expenses = state.expenses.filter(e => !landedIds.has(e.platformId)).concat(incomingExpenses);
+  } else {
+    state.expenses = state.expenses.concat(incomingExpenses);
+  }
   save(); render();
   toast("Импорт: добавлено " + added + ", заменено " + replaced + ", пропущено " + skipped);
 }
@@ -1851,6 +2324,8 @@ function deletePlatform(id) {
   const p = state.platforms[idx];
   const unlinked = state.platforms.filter(x => x.plan.paymentId === id).map(x => x.id);
   unlinked.forEach(x => { const t = byId(x); if (t) t.plan.paymentId = ""; });
+  const removedExpenses = state.expenses.filter(e => e.platformId === id);
+  state.expenses = state.expenses.filter(e => e.platformId !== id);
   state.platforms.splice(idx, 1);
   const prevFilter = filter.pay;
   if (filter.pay === id) filter.pay = "";
@@ -1862,6 +2337,7 @@ function deletePlatform(id) {
     fn: () => {
       state.platforms.splice(Math.min(idx, state.platforms.length), 0, p);
       unlinked.forEach(x => { const t = byId(x); if (t) t.plan.paymentId = id; });
+      state.expenses = state.expenses.concat(removedExpenses);
       filter.pay = prevFilter;
       save(); render();
       toast("Восстановлено: «" + p.name + "»");
@@ -2300,12 +2776,59 @@ $("#cardOv").addEventListener("click", async e => {
   }
   if (act === "del" && p) {
     const used = payUsage(p.id);
+    const ownExpenses = expensesForPlatform(p.id).length;
     const ok = await askConfirm("Удалить «" + p.name + "»?",
       "Запись и её секреты исчезнут из базы. Отменить это будет нельзя." +
+      (ownExpenses ? " Вместе с карточкой исчезнут оплаты: " + ownExpenses + "." : "") +
       (used.count ? " Через неё оплачивается платформ: " + used.count + " — они останутся, у них опустеет поле «Чем платим»." : ""),
       "Удалить", true);
     if (ok) deletePlatform(p.id);
   }
+  if (act === "addExpense" && p) { await flowExpense(p.id, null); return; }
+  if (act === "editExpense" && p && btn.dataset.expense) { await flowExpense(p.id, btn.dataset.expense); return; }
+  if (act === "delExpense" && p && btn.dataset.expense) {
+    const row = expenseById(btn.dataset.expense);
+    if (!row) return;
+    const ok = await askConfirm("Удалить оплату?",
+      fmtDate(row.date) + " · " + (EXPENSE_TYPE_LABEL[row.type] || row.type) + " · " + fmtMoney(row.amount, row.currency),
+      "Удалить", true);
+    if (!ok) return;
+    removeExpense(row.id);
+    save();
+    render();
+    toast("Оплата удалена");
+    openCard(p.id);
+  }
+});
+
+$("#expenseReport").addEventListener("click", e => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  const act = btn.dataset.act;
+  if (act === "closeReport") { $("#expenseReport").hidden = true; return; }
+  if (act === "reportMonth") {
+    reportRange = monthRange(Number(btn.dataset.offset) || 0);
+    renderExpenseReport();
+    return;
+  }
+  if (act === "reportApply") {
+    const from = $("#reportFrom") && $("#reportFrom").value;
+    const to = $("#reportTo") && $("#reportTo").value;
+    if (!from || !to) { toast("Укажите обе даты"); return; }
+    if (from > to) { toast("Дата «с» позже даты «по»"); return; }
+    reportRange = { from: from, to: to };
+    renderExpenseReport();
+    return;
+  }
+  if (act === "chartMode") {
+    reportChartMode = btn.dataset.mode === "native" ? "native" : "rub";
+    renderExpenseReport();
+  }
+});
+$("#reportBtn").addEventListener("click", () => {
+  reportRange = monthRange(0);
+  renderExpenseReport();
+  $("#expenseReport").scrollIntoView({ behavior: "smooth", block: "start" });
 });
 $("#dlgOv").addEventListener("click", e => {
   if (e.target === $("#dlgOv") || e.target.closest("[data-close]")) closeDlg(null);

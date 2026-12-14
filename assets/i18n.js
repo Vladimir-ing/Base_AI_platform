@@ -408,9 +408,30 @@
     "Сравнить AI-сервисы": "Compare AI services",
     "Цена, использование, рейтинг и ценность": "Price, usage, rating and value",
     "Сравнить": "Compare",
+    "Отчёт по тратам": "Spending report",
     "Выберите минимум две платформы.": "Select at least two platforms.",
     "Можно сравнить максимум четыре платформы.": "You can compare up to four platforms.",
-    "Сравнение платформ": "Platform comparison"
+    "Сравнение платформ": "Platform comparison",
+    "Добавить оплату": "Add payment",
+    "Оплаты": "Payments",
+    "Подписка": "Subscription",
+    "Покупка аккаунта": "Account purchase",
+    "Верификация": "Verification",
+    "Прочее": "Other",
+    "Этот месяц": "This month",
+    "Прошлый месяц": "Last month",
+    "Итого по валютам": "Total by currency",
+    "Справочно в ₽ по курсу ЦБ": "Rub equivalent at CBR rate",
+    "По сервисам": "By service",
+    "По типам": "By type",
+    "Диаграмма": "Chart",
+    "В рублях": "In rubles",
+    "В валюте оплат": "In payment currency",
+    "Скрыть": "Hide",
+    "Показать": "Show",
+    "Факт оплат за период. Сводка сверху — прогноз по текущим подпискам.": "Actual payments for the period. The summary above is a forecast from current subscriptions.",
+    "Текущий тариф": "Current plan",
+    "Цена и период меняются из журнала оплат: добавьте оплату типа «Подписка». Здесь можно поправить только название тарифа, дату продления и способ оплаты.": "Price and period change from the payment log: add a Subscription payment. Here you can edit only the plan name, renewal date and payment method."
   });
 
   /* ═══ Фильтры и сетка ═══ */
