@@ -15,7 +15,7 @@ on:
       - "assets/route-guard.js"
       - "assets/supabase-client.js"
       - "assets/security-utils.js"
-      - "assets/landing.js"
+      - "index.html"
       - ".github/workflows/ai-core-mainline-auth.yml"
 
 permissions:
@@ -36,7 +36,6 @@ jobs:
           node --check assets/route-guard.js
           node --check assets/supabase-client.js
           node --check assets/security-utils.js
-          node --check assets/landing.js
 
       - name: Check Auth structure
         run: |
@@ -47,7 +46,7 @@ jobs:
           grep -q 'signOut' assets/route-guard.js
           grep -q 'new URL("index.html"' assets/route-guard.js
           grep -q 'ai-core-lang-v1' assets/auth-page.js
-          grep -q 'ai-core-lang-v1' assets/landing.js
+          grep -q 'ai-core-lang-v1' index.html
           grep -q 'ai-platforms-vault-v1' assets/app.js
 
       - name: Check frontend key safety
