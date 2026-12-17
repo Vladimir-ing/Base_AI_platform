@@ -389,7 +389,11 @@ function monthRange(offset) {
   const now = new Date();
   const start = new Date(now.getFullYear(), now.getMonth() + (offset || 0), 1);
   const end = new Date(now.getFullYear(), now.getMonth() + (offset || 0) + 1, 0);
-  const iso = d => d.toISOString().slice(0, 10);
+  const iso = d => [
+    d.getFullYear(),
+    String(d.getMonth() + 1).padStart(2, "0"),
+    String(d.getDate()).padStart(2, "0")
+  ].join("-");
   return { from: iso(start), to: iso(end) };
 }
 
@@ -2212,7 +2216,10 @@ function mergePayments(data, incoming) {
 async function doImport(data) {
   if (!data || !Array.isArray(data.platforms)) { toast("Это не похоже на файл базы"); return; }
   const incoming = data.platforms.map(normalize);
-  const fresh = !isSetUp() && state.platforms.every(p => String(p.id).startsWith("seed-"));
+  // A legacy backup has no journal. An explicit empty array still means an empty journal.
+  const backupExpenses = Array.isArray(data.expenses) ? data.expenses : null;
+  const fresh = !isSetUp() && !state.expenses.length &&
+    state.platforms.every(p => String(p.id).startsWith("seed-"));
 
   if (fresh) {
     const ok = await askConfirm("Восстановить из файла",
@@ -2221,7 +2228,7 @@ async function doImport(data) {
     state.meta = data.meta || null;
     state.payments = (data.payments || []).map(normPayment);
     state.platforms = incoming;
-    state.expenses = (data.expenses || []).map(normExpense);
+    state.expenses = (backupExpenses || []).map(normExpense);
     cryptoKey = null;
     migratePayments();
     save(); render();
@@ -2300,7 +2307,7 @@ async function doImport(data) {
     if (p.plan.paymentId === p.id) p.plan.paymentId = "";
   });
   const landedIds = new Set(landed.map(p => p.id));
-  const incomingExpenses = (data.expenses || []).map(normExpense).map(e => {
+  const incomingExpenses = (backupExpenses || []).map(normExpense).map(e => {
     const next = Object.assign({}, e, {
       id: uid(),
       platformId: idMap[e.platformId] || e.platformId
@@ -2308,7 +2315,7 @@ async function doImport(data) {
     if (next.paymentId && !payEntity(next.paymentId)) next.paymentId = "";
     return next;
   }).filter(e => landedIds.has(e.platformId));
-  if (mode === "replace") {
+  if (mode === "replace" && backupExpenses !== null) {
     state.expenses = state.expenses.filter(e => !landedIds.has(e.platformId)).concat(incomingExpenses);
   } else {
     state.expenses = state.expenses.concat(incomingExpenses);
